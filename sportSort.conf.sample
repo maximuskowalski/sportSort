@@ -1,16 +1,22 @@
-########################################
-######## CONFIG FILE FOR sportSort
-########################################
+# Copy to sportSort.conf beside the script. Use your actual Linux paths.
+src_dir="/mnt/media/downloads/sports"
+dst_dir="/mnt/media/sports"        # The final folder, without the league name.
 
-#________ directories
+# Optional. Empty values leave unmatched games in place and disable logging.
+man_dst_dir=""
+log_file_dir=""
+webhook_url=""                    # Optional Apprise URL for review moves.
 
-src_dir="/mnt/unionfs/downloads/nzbs/nzbget/completed/sports"            # where files are to be found for moving and renaming
-dst_dir="/mnt/unionfs/Media/sports"                                      # the top level directory where you want renamed files to be placed
+# Preview until you use --apply or change this to false.
+dry_run=true
+min_age_minutes=1                 # 0 includes newly written files.
+date_order=DMY                    # MDY for ambiguous US dates like 05.06.2021.
+season_mode=auto                  # calendar to use game years for every league.
 
-man_dst_dir="/mnt/unionfs/downloads/nzbs/nzbget/completed/sportsort_fix" # directory where files should go that aren't able to handled correctly and require manual intervention
-
-log_file_dir="/home/${USER}/logs"                                        # directory to save the logfiles
-
-#________ notifications
-
-webhook_url="discord://12345678901234567890/abcdefghijklmnopqrstuvwxyz"  # example only, format is"service://YOUR_WEBHOOK_URL"
+# Optional AutoPulse refresh. --autopulse and --no-autopulse override enabled.
+autopulse_enabled=false
+autopulse_mode=folder             # folder = autoscan, file = manual
+autopulse_url="${AUTOPULSE_URL:-http://127.0.0.1:2875}"  # API, without /triggers
+autopulse_username="${AUTOPULSE_USERNAME:-}"
+autopulse_password="${AUTOPULSE_PASSWORD:-}"
+autopulse_root="${AUTOPULSE_ROOT:-}" # Blank uses dst_dir. Otherwise use its container path.
