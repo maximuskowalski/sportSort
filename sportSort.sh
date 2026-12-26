@@ -1,761 +1,571 @@
 #!/usr/bin/env bash
 # https://github.com/maximuskowalski/sportSort/blob/main/sportSort.sh
+# All-season edition. The original MIT license is included below.
+# MIT License
+#
+# Copyright (c) 2023 Max Kowalski
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
-# enable during debug and dev
-# possible set as a config var
-# set -x
+set -euo pipefail
 
-set -Eeuo pipefail
+usage() {
+    cat <<'HELP'
+Usage: bash sportSort.sh [--dry-run | --apply] [--autopulse | --no-autopulse] [--config FILE]
+       bash sportSort.sh [--dry-run | --apply] [--autopulse | --no-autopulse] SOURCE FINAL_FOLDER
 
-IFS=$'\n\t'
-
-#________ STUFF TO DO STILL
-
-### TODO need to add handling for torrents since they will be seeding still
-### setup log rotation?
-### notification on a manual fix req'd
-### clean comments
-### clean functions
-### add file name collector - DONE - in sort and move function
-### change logfile name
-### years or seasons
-### draw a workings picture
-### RENAME FUNCTIONS BETTERER
-
-#________ VARS ( NOW IN CONFIG FILE )
-
-# shellcheck source-path=SCRIPTDIR
-source "$(dirname "$0")/sportSort.conf"
-
-#________ PREDEFINED DICTIONARIES AND ARRAYS
-
-# An array containing the names of various sports leagues, used for identifying the type of each file.
-# These names are not case-sensitive and may include spaces or periods.
-# Note: "NHL.RS" is included as a separate item to match files with a specific naming convention - it may be possible to remove this as date fix functions improve. May be able to use "liga" as term to cover all Spanish La Liga variations.
-the_sport_types=("nba" "nfl" "NHL.RS" "nhl" "mlb" "epl" "Spanish.La.Liga" "Spanish La Liga" "la.liga" "La.Liga" "la liga" "Premier.League")
-
-# Dictionary to map sport types to desired names
-declare -A sport_name_map=(["epl"]="English Premier League" ["Premier.League"]="English Premier League" ["Premier League"]="English Premier League" ["Spanish La Liga"]="Spanish La Liga" ["la.liga"]="Spanish La Liga" ["La.Liga"]="Spanish La Liga" ["la liga"]="Spanish La Liga" ["Spanish.La.Liga"]="Spanish La Liga" ["nba"]="NBA" ["nfl"]="NFL" ["nhl"]="NHL" ["NHL.RS"]="NHL" ["mlb"]="MLB")
-
-# Dictionary to map NHL team codes to desired names
-# CHC is not real but appears in some files
-declare -A nhl_team_names_map=(["ANA"]="Anaheim Ducks" ["ARI"]="Arizona Coyotes" ["BOS"]="Boston Bruins" ["BUF"]="Buffalo Sabres" ["CGY"]="Calgary Flames" ["CAR"]="Carolina Hurricanes" ["CHC"]="Carolina Hurricanes" ["CHI"]="Chicago Blackhawks" ["COL"]="Colorado Avalanche" ["CBJ"]="Columbus Blue Jackets" ["DAL"]="Dallas Stars" ["DET"]="Detroit Red Wings" ["EDM"]="Edmonton Oilers" ["FLA"]="Florida Panthers" ["LAK"]="Los Angeles Kings" ["MIN"]="Minnesota Wild" ["MTL"]="Montreal Canadiens" ["NSH"]="Nashville Predators" ["NJD"]="New Jersey Devils" ["NYI"]="New York Islanders" ["NYR"]="New York Rangers" ["OTT"]="Ottawa Senators" ["PHI"]="Philadelphia Flyers" ["PIT"]="Pittsburgh Penguins" ["SJS"]="San Jose Sharks" ["SEA"]="Seattle Kraken" ["STL"]="St. Louis Blues" ["TBL"]="Tampa Bay Lightning" ["TOR"]="Toronto Maple Leafs" ["VAN"]="Vancouver Canucks" ["VGK"]="Vegas Golden Knights" ["WSH"]="Washington Capitals" ["WPG"]="Winnipeg Jets")
-
-###########################
-#________ FUNCTIONS
-###########################
-
-#________ set up functions to create dirs if not exist
-
-run_setup() {
-
-    # check if script user is root and exit in case of dirty rooter
-    if [ "$(id -u)" = 0 ]; then
-        echo "Running as root or with sudo is not supported. Exiting."
-        exit 1
-    fi
-
-    # check if $src_dir and $dst_dir exist exit in case of laziness
-    if [ ! -d "$src_dir" ] || [ ! -d "$dst_dir" ]; then
-        echo "Error: $src_dir or $dst_dir does not exist"
-        exit 1
-    fi
-
-    # make sure the logs directory exists
-    if [ ! -d "$log_file_dir" ]; then
-        mkdir -p "$log_file_dir"
-    fi
-
-    # create log files if they don't exist
-    [ ! -e "$log_file_dir"/sportSort.log ] && touch "$log_file_dir"/sportSort.log
-    [ ! -e "$log_file_dir"/sportSort_filename.log ] && touch "$log_file_dir"/sportSort_filename.log
-
-    # create directories for each sport type
-    for sport_type in "${the_sport_types[@]}"; do
-        create_year_directory "$sport_type"
-        create_manual_year_directory "$sport_type"
-    done
-
+With no paths, read sportSort.conf beside this script. For compatibility,
+configured runs move files unless dry_run=true or --dry-run is specified.
+With two paths, skip the config and preview unless --apply is specified.
+Unrecognized games stay in place unless man_dst_dir is configured.
+Scans MKV, MP4, TS, MPG, SRT and EDL files, ignoring extension case.
+Untagged games can use a league folder or a recognized MLB matchup.
+--min-age 0 includes newly copied files. Use only with completed recordings.
+--autopulse queues changed season folders after moving. Default endpoint:
+http://127.0.0.1:2875/triggers/autoscan. Set AUTOPULSE_URL to the API base
+URL, and optionally AUTOPULSE_USERNAME, AUTOPULSE_PASSWORD and AUTOPULSE_ROOT.
+--no-autopulse disables all requests for this run. Preview never sends requests.
+HELP
 }
 
-create_year_directory() {
+die() { printf 'sportSort: %s\n' "$*" >&2; exit 1; }
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+config='' mode='' man_dst_dir='' log_file_dir='' webhook_url=''
+min_age_minutes=1
+age_override=''
+default_league=''
+date_order=DMY
+season_mode=auto
+dry_run=false
+autopulse_override=''
+autopulse_enabled=false
+autopulse_url=${AUTOPULSE_URL:-http://127.0.0.1:2875}
+autopulse_username=${AUTOPULSE_USERNAME:-}
+autopulse_password=${AUTOPULSE_PASSWORD:-}
+autopulse_root=${AUTOPULSE_ROOT:-}
+autopulse_mode=folder
 
-    local sport_type="$1"
-    local year_directory="2022-2023"
-    # local year_directory="${current_year}"
-    # TODO this will need revising to accommodate other seasons
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --dry-run|-n) mode=true ;;
+        --apply) mode=false ;;
+        --min-age) (( $# >= 2 )) || die 'Missing age in minutes.'; age_override=$2; shift ;;
+        --autopulse) autopulse_override=true ;;
+        --no-autopulse) autopulse_override=false ;;
+        --config) (( $# >= 2 )) || die 'Missing config path.'; config=$2; shift ;;
+        --) shift; break ;;
+        -*) die "Unknown option $1. See --help." ;;
+        *) break ;;
+    esac
+    shift
+done
 
-    # Make sure the destination directory exists
-    if [ ! -d "$dst_dir/${sport_name_map[$sport_type]}" ]; then
-        mkdir -p "$dst_dir/${sport_name_map[$sport_type]}"
-        # need to add check for year once it becomes fluid
-        mkdir -p "$dst_dir/${sport_name_map[$sport_type]}/$year_directory"
+if (( $# == 2 )) && [[ -z $config ]]; then
+    src_dir=$1
+    dst_dir=$2
+    dry_run=true
+elif (( $# == 0 )); then
+    config=${config:-"$script_dir/sportSort.conf"}
+    [[ -r $config ]] || die "Missing $config. Pass SOURCE FINAL_FOLDER or see --help."
+    # shellcheck source=/dev/null
+    source "$(realpath -e -- "$config")"
+else
+    usage >&2
+    exit 1
+fi
+dry_run=${mode:-$dry_run}
+min_age_minutes=${age_override:-$min_age_minutes}
+autopulse_enabled=${autopulse_override:-$autopulse_enabled}
+[[ $dry_run == true || $dry_run == false ]] || die 'dry_run must be true or false.'
+[[ $min_age_minutes =~ ^[0-9]+$ ]] || die 'min_age_minutes must be a nonnegative integer.'
+[[ $date_order == MDY || $date_order == DMY ]] || die 'date_order must be DMY or MDY.'
+[[ $season_mode == auto || $season_mode == calendar ]] || die 'season_mode must be auto or calendar.'
+case ${default_league^^} in
+    '') ;;
+    MLB|NHL|NBA|NFL) default_league=${default_league^^} ;;
+    EPL|'ENGLISH PREMIER LEAGUE') default_league='English Premier League' ;;
+    'LA LIGA'|'SPANISH LA LIGA') default_league='Spanish La Liga' ;;
+    *) die 'Unsupported default_league. Use MLB, NHL, NBA, NFL, EPL or La Liga.' ;;
+esac
+[[ -n ${src_dir:-} && -d $src_dir ]] || die 'Set src_dir to an existing folder.'
+[[ -n ${dst_dir:-} ]] || die 'Set dst_dir to the final folder.'
+src_dir=$(realpath -e -- "$src_dir")
+dst_dir=$(realpath -m -- "$dst_dir")
+[[ $src_dir != / ]] || die 'Choose a sports folder as the source.'
+[[ $autopulse_enabled == true || $autopulse_enabled == false ]] || die 'autopulse_enabled must be true or false.'
+if [[ $autopulse_enabled == true ]]; then
+    case "$autopulse_mode" in
+        folder) pulse_trigger=autoscan; pulse_param=dir ;;
+        file)   pulse_trigger=manual; pulse_param=path ;;
+        *) die 'autopulse_mode must be folder or file.' ;;
+    esac
+    [[ $autopulse_url =~ ^https?://[^/@?#[:space:]]+(/[^?#[:space:]]*)?$ ]] ||
+        die 'Set autopulse_url to the HTTP(S) base URL without credentials or query parameters.'
+    [[ -z $autopulse_password || -n $autopulse_username ]] || die 'Set autopulse_username with the password.'
+    [[ $autopulse_username != *:* ]] || die 'AutoPulse usernames cannot contain a colon.'
+    autopulse_root=${autopulse_root:-$dst_dir}
+    [[ $autopulse_root == /* ]] || die 'autopulse_root must be an absolute path inside AutoPulse.'
+    if [[ $dry_run == false ]]; then
+        command -v curl >/dev/null || die 'Install curl to use AutoPulse.'
+    fi
+fi
+if [[ -n $man_dst_dir ]]; then
+    man_dst_dir=$(realpath -m -- "$man_dst_dir")
+    [[ $man_dst_dir != "$src_dir" && $man_dst_dir != "$dst_dir" ]] ||
+        die 'Use a separate folder for manual review.'
+fi
+if [[ $dry_run == false && -n $log_file_dir ]]; then
+    mkdir -p -- "$log_file_dir"
+    touch -- "$log_file_dir/sportSort.log" "$log_file_dir/sportSort_filename.log"
+fi
+
+log() {
+    printf '%s\n' "$*"
+    if [[ $dry_run == false && -n $log_file_dir ]]; then
+        printf '%s\n' "$*" >>"$log_file_dir/sportSort.log"
     fi
 }
-
-create_manual_year_directory() {
-
-    local sport_type="$1"
-    local year_directory="2022-2023"
-    # local year_directory="${current_year}"
-    # TODO this will need revising to accommodate other seasons
-
-    # Make sure the destination directory exists
-    if [ ! -d "$man_dst_dir/${sport_name_map[$sport_type]}" ]; then
-        mkdir -p "$man_dst_dir/${sport_name_map[$sport_type]}"
-        # need to add check for year once it becomes fluid
-        mkdir -p "$man_dst_dir/${sport_name_map[$sport_type]}/$year_directory"
-    fi
-}
-
-#________ brain sort decision functions
-
-send_to_sort() {
-
-    # iterate over the sport types
-    for sport_type in "${the_sport_types[@]}"; do
-        sort_and_move_files "$sport_type"
-    done
-}
-
-sort_and_move_files() {
-
-    local sport_type="$1"
-    local src_dir_pattern="*${sport_type}*"
-
-    echo "sorting_sport_type: $sport_type"
-
-    # shellcheck disable=SC2154
-    # use mapfile to assign the output of find to an array - file must be at least 1min old
-    mapfile -t files < <(find "$src_dir" -type f -iname "$src_dir_pattern*.mkv" -mmin +1)
-
-    for file in "${files[@]}"; do
-        # Extract the base file name without the path
-        base_file=$(basename "$file")
-        echo "filename: $base_file"
-        # use basename to gather names only here
-        echo "$base_file" >>"$log_file_dir"/sportSort_filename.log
-
-        if [[ $file =~ S[0-9]{2}E[0-9]{2} ]]; then
-            echo "episode_format send: $file" >>"$log_file_dir"/sportSort.log
-            episode_format "$file"
-
-        elif [[ $file =~ .*[nN][hH][lL].*[rR][sS].*2023.* ]]; then
-            echo "dirtydate send: $file" >>"$log_file_dir"/sportSort.log
-            move_nhlrs_dirty_date_files "$file"
-
-        elif [[ $file =~ [nN][hH][lL]-2023-.*@.* ]]; then
-            echo "threeletter send: $file" >>"$log_file_dir"/sportSort.log
-            rename_nhl_threeletter_files "$file"
-
-        elif [[ ! $file =~ [vV][sS] ]]; then
-            echo "no Vs - episode_format send: $file" >>"$log_file_dir"/sportSort.log
-            episode_format "$file"
-
-        elif [[ $file =~ [lL][iI][gG][aA] ]]; then
-            echo "eslaliga send: $file" >>"$log_file_dir"/sportSort.log
-            es_la_liga_problemo_rename "$file"
-        else
-            echo "mnr send: $file" >>"$log_file_dir"/sportSort.log
-            move_and_other_files "$file"
-        fi
-    done
-}
-
-#________ sorter functions
-
-episode_format() {
-
-    # lets strip the stuff we don't want and then pass to a manual intervention directory
-    # we could do this for all files that don't pass some test as well and this lets the
-    # script be more usable immediately while trying to fix issues.
-    # if we outsource the actual move function to it's own thing it could be included in that
-    local file="$1"
-
-    local mnof_sporttype=$sport_type
-    echo "$mnof_sporttype" >>"$log_file_dir"/sportSort.log
-
-    echo "sport_type is: $sport_type" >>"$log_file_dir"/sportSort.log
-    echo "desired name is: ${sport_name_map[$sport_type]}" >>"$log_file_dir"/sportSort.log
-
-    # Extract the base file name without the path
-    base_file=$(basename "$file")
-
-    echo "episode_format base_file name: $base_file" >>"$log_file_dir"/sportSort.log
-
-    # strip spaces and ..'s uppercase the sport type
-    new_base_file="$(echo "$base_file" |
-        sed -e "s/${mnof_sporttype}/${sport_name_map[$sport_type]^^}/Ig" \
-            -e 's/ /./g' \
-            -e 's/\.\././g')"
-
-    echo "stripped new_base_file name: $new_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Remove unwanted strings from the file name
-    clean_base_file="$(remove_strings "$new_base_file")"
-
-    echo "episode remove_strings clean_base_file name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Call fix_date to fix the date string in the filename
-    # should be no date on these but if it is there we should clean and keep
-    # now using this function to strip other invalid files, perhaps rename
-    clean_base_file=$(fix_date "$clean_base_file")
-
-    echo "episode fix_date clean_base_file name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # redo space cleaning and .. in case we get some
-    clean_base_file="$(echo "$clean_base_file" |
-        sed -e 's/ /./g' \
-            -e 's/\.\././g')"
-
-    echo "episode final clean_base_file name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    if [[ "$clean_base_file" =~ [0-9]{4}-[0-9]{2}-[0-9]{2} && "$clean_base_file" =~ (v|V)(s|S) ]]; then
-        # check file name has valid date format YYYY-MM-DD and contains "vs"
-        file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    else
-        # otherwise, move file to the manual intervention dir with new name
-        manual_fix "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    fi
-
-}
-
-rename_nhl_threeletter_files() {
-
-    local file="$1"
-
-    # Log the NHL team names map
-    echo "${nhl_team_names_map[@]}"
-
-    # Extract the base file name without the path
-    base_file=$(basename "${file}")
-
-    # Remove unwanted strings from the file name
-    new_base_file="$(remove_strings "${base_file}")"
-    echo "nhl_threeletter: ${file} was renamed with remove strings as ${new_base_file}" >>"$log_file_dir"/sportSort.log
-
-    # Extract team codes from the file name
-    mapfile -t teams < <(basename "${new_base_file}" | grep -o '^NHL-[0-9-]\+_\([A-Z]\{3\}\)@[A-Z]\{3\}' | sed -E 's/.*_([A-Z]{3})@([A-Z]{3}).*/\1\n\2/')
-
-    # Log the teams array
-    echo "nhl_threeletter: teams array: ${teams[*]}" >>"$log_file_dir"/sportSort.log
-
-    if [ ${#teams[@]} -ne 2 ]; then
-        echo "nhl_threeletter: Error: bad number of teams in file name" >>"$log_file_dir"/sportSort.log
-        mv "$file" "$man_dst_dir/${sport_name_map[$sport_type]}/2022-2023/$new_base_file"
-        return
-    fi
-
-    # Use dictionary to look up full team names
-    home_team="${nhl_team_names_map[${teams[0]}]}"
-    away_team="${nhl_team_names_map[${teams[1]}]}"
-    echo "threeletter teams: home_team: $home_team away_team: $away_team " >>"$log_file_dir"/sportSort.log
-
-    # Log the teams array
-    echo "${teams[@]}" >>"$log_file_dir"/sportSort.log
-    echo "team codes: ${teams[*]}" >>"$log_file_dir"/sportSort.log
-
-    # Create new file name
-    clean_base_file="NHL.$(basename "${new_base_file}" | grep -o '^NHL-[0-9-]\+' | sed 's/NHL-//').$(echo "${home_team}" | tr ' ' '.').vs.$(echo "${away_team}" | tr ' ' '.').mkv"
-
-    # Rename and move file
-    # TODO use filemover functions.
-
-    echo "rename_nhl_threeletter_files clean_base_file name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    if [[ "$clean_base_file" =~ [0-9]{4}-[0-9]{2}-[0-9]{2} && "$clean_base_file" =~ (v|V)(s|S) ]]; then
-        # check file name has valid date format YYYY-MM-DD and contains "vs"
-        file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    else
-        # otherwise, move file to the manual intervention dir with new name
-        manual_fix "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    fi
-
-    # mv "${file}" "$dst_dir/${sport_name_map[$sport_type]}/2022-2023/${new_file}"
-    # echo "3 letter rename: ${file} was sent to ${sport_name_map[$sport_type]} as ${new_file}" >>"$log_file_dir"/sportSort.log
-
-}
-
-move_nhlrs_dirty_date_files() {
-
-    local file="$1"
-
-    # Extract the base file name without the path
-    base_file=$(basename "${file}")
-
-    # Remove unwanted strings from the file name
-    new_base_file="$(remove_strings "${base_file}")"
-    echo "dirty date files: ${file} was renamed with remove strings as ${new_base_file}" >>"$log_file_dir"/sportSort.log
-
-    # Call fix_date_nhl_rs to fix the date string in the filename
-    fixed_base_file="$(fix_date_nhl_rs "${new_base_file}")"
-    if [[ "$fixed_base_file" != "$new_base_file" ]]; then
-        echo "dirty date files: ${new_base_file} was renamed with fix_date_nhl_rs as ${fixed_base_file}" >>"$log_file_dir"/sportSort.log
-    fi
-
-    # Make sure no double ..'s and no " "'s
-    clean_base_file="$(echo "$fixed_base_file" |
-        sed -e 's/ /./g' \
-            -e 's/\.\././g')"
-
-    # Move file to the destination dir with new name
-    # TODO use filemover functions.
-
-    echo "dirty_date_files clean_base_file name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    if [[ "$clean_base_file" =~ [0-9]{4}-[0-9]{2}-[0-9]{2} && "$clean_base_file" =~ (v|V)(s|S) ]]; then
-        # check file name has valid date format YYYY-MM-DD and contains "vs"
-        file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    else
-        # otherwise, move file to the manual intervention dir with new name
-        manual_fix "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    fi
-
-    # if [ -f "$dst_dir/${sport_name_map[$sport_type]}/2022-2023/$clean_base_file" ]; then
-    #     rm "$file"
-    # else
-    #     mv -n "$file" "$dst_dir/${sport_name_map[$sport_type]}/2022-2023/$clean_base_file"
-    # fi
-    # echo "Moved $file to $dst_dir/${sport_name_map[$sport_type]}/2022-2023/$clean_base_file" >>"$log_file_dir"/sportSort.log
-
-}
-
-es_la_liga_problemo_rename() {
-
-    local file="$1"
-
-    echo "This file is being passed through es_la_liga_problemo_rename" >>"$log_file_dir"/sportSort.log
-
-    # Extract the base file name without the path
-    base_file=$(basename "$file")
-
-    # Log the name of the original file.
-    echo "laligaProblemo base_file name: $base_file" >>"$log_file_dir"/sportSort.log
-
-    # Replace "La Liga" with "SPANISH.LA.LIGA" in the file name.
-    # Remove spaces and consecutive dots.
-    new_base_file="$(echo "$base_file" |
-        sed -e 's/\b\(Spanish\.La\.Liga\|La\.Liga\|La\s*Liga\|la\.liga\)\b/SPANISH.LA.LIGA/gI' \
-            -e 's/ /./g' \
-            -e 's/\.\././g')"
-
-    # Log the new base file name.
-    echo "laligaProblemo new_base_file name: $new_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Remove unwanted strings from the file name
-    clean_base_file="$(remove_strings "$new_base_file")"
-    # Log the file name with unwanted strings removed.
-    echo "laligaProblemo strings name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Check if the file name matches the pattern for dates as "MM-DD-YYYY".
-    # If it does, send it to the "usa_dateriser" function to fix the date format.
-    if [[ "$clean_base_file" =~ ([0-9]{1,2})[-.]([0-9]{1,2})[-.]([0-9]{4}) ]]; then
-        echo "laligaProblemo file sent to usa_dateriser" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(usa_dateriser "$clean_base_file")
-
-    # Check if the file name matches a pattern where the year appears in the middle of the file name with no MM-DD
-    # If it does, send it to the "fix_split_date" function to fix the date format.
-    elif [[ "$clean_base_file" =~ ^([^0-9]*[^0-9]{4})([0-9]{4})(.*)\.[^\.]+$ && ! "${BASH_REMATCH[1]}" =~ [0-9]{4}\.$ ]]; then
-        echo "laligaProblemo file sent to fix_split_date" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(fix_split_date "$clean_base_file")
-
-    # Check if the file name matches the pattern for consecutive year string "YYYY.YYYY".
-    # If it does, send it to the "fix_consecutive_year" function to fix the date format.
-    elif [[ "$clean_base_file" =~ ([0-9]{4})\.([0-9]{4}) ]]; then
-        echo "laligaProblemo file sent to fix_consecutive_year" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(fix_consecutive_year "$clean_base_file")
-
-    # If the file name doesn't match any of the above patterns, assume that the date is in "DD-MM-YYYY", "DD.MM.YYYY", or "DD MM YYYY" format.
-    # Send it to the "fix_date" function to fix the date format.
-    else
-        echo "laligaProblemo file sent to fix_date" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(fix_date "$clean_base_file")
-
-    fi
-
-    # Log the file name after the date fixing function has been applied.
-    echo "laligaProblemo after date fixing function  name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # move file to the destination dir with new name ( add check for vs? )
-    if [[ "$clean_base_file" =~ [0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
-        # checks if file name has valid date format YYYY-MM-DD
-        file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    else
-        # move file to the manual intervention dir with new name
-        manual_fix "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    fi
-
-}
-
-move_and_other_files() {
-
-    local file="$1"
-
-    # Set mv and other files_sporttype to the current sport_type
-    local mnof_sporttype=$sport_type
-
-    # Log the current sport_type
-    echo "sport_type is: $sport_type" >>"$log_file_dir"/sportSort.log
-
-    # Log the desired directory name based on the sport_type
-    echo "desired name is: ${sport_name_map[$sport_type]}" >>"$log_file_dir"/sportSort.log
-
-    # Extract the base file name without the path
-    base_file=$(basename "$file")
-
-    # Log the base file name
-    echo "move_and_other_files new_base_file before: $base_file" >>"$log_file_dir"/sportSort.log
-
-    # Replace the sport type portion of the file name with the desired dictionary name
-    new_base_file="$(echo "$base_file" |
-        sed -e "s/${mnof_sporttype}/${sport_name_map[$sport_type]^^}/Ig" \
-            -e 's/ /./g' \
-            -e 's/\.\././g')"
-
-    # Remove unwanted strings from the file name
-    clean_base_file="$(remove_strings "$new_base_file")"
-    echo "move_and_other_files remove_strings name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Check if the file name matches the pattern for dates as "MM-DD-YYYY".
-    # If it does, send it to the "usa_dateriser" function to fix the date format.
-    if [[ "$clean_base_file" =~ ([0-9]{1,2})[-.]([0-9]{1,2})[-.]([0-9]{4}) ]]; then
-        echo "move_n_other file sent to usa_dateriser" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(usa_dateriser "$clean_base_file")
-
-    # Check if the file name matches a pattern where the year appears in the middle of the file name with no MM-DD
-    # If it does, send it to the "fix_split_date" function to fix the date format.
-    elif [[ "$clean_base_file" =~ ^([^0-9]*[^0-9]{4})([0-9]{4})(.*)\.[^\.]+$ && ! "${BASH_REMATCH[1]}" =~ [0-9]{4}\.$ ]]; then
-        echo "move_n_other file sent to fix_split_date" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(fix_split_date "$clean_base_file")
-
-    # If the file name doesn't match any of the above patterns, assume that the date is in "DD-MM-YYYY", "DD.MM.YYYY", or "DD MM YYYY" format.
-    # Send it to the "fix_date" function to fix the date format.
-    else
-        echo "move_n_other file sent to fix_date" >>"$log_file_dir"/sportSort.log
-        clean_base_file=$(fix_date "$clean_base_file")
-
-    fi
-
-    # Log the file name after the date fixing function has been applied.
-    echo "move_and_other_files fix date name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # Call the file_mover function to move the file to the desired directory with the cleaned up name
-    # file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-
-    # Log the file name after the date fixing function has been applied.
-    echo "move_and_other_file clean name: $clean_base_file" >>"$log_file_dir"/sportSort.log
-
-    # move file to the destination dir with new name ( add check for vs? )
-    if [[ "$clean_base_file" =~ [0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
-        # checks if file name has valid date format YYYY-MM-DD
-        file_mover "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    else
-        # move file to the manual intervention dir with new name
-        manual_fix "$file" "$clean_base_file" "${sport_name_map[$sport_type]}"
-    fi
-
-}
-
-#________ mover functions
-
-manual_fix() {
-
-    echo "THIS FILE HANDLED BY manual_fix" >>"$log_file_dir"/sportSort.log
-    local file="$1"
-    echo "manual_fix -  file: $file" >>"$log_file_dir"/sportSort.log
-    local clean_name="$2"
-    echo "manual_fix -  clean_name: $clean_name" >>"$log_file_dir"/sportSort.log
-    local sporttype="$3"
-    echo "sporttype -  sporttype: $sporttype" >>"$log_file_dir"/sportSort.log
-
-    # Move file to the destination dir with new name, delete if it already exists
-    if [ -n "$(find "$man_dst_dir/${sporttype}/2022-2023" -maxdepth 1 -type f -iname "$(echo "$clean_name" | tr '[:upper:]' '[:lower:]')")" ]; then
-        rm "$file"
-    else
-        mv -n "$file" "$man_dst_dir/${sporttype}/2022-2023/$clean_name"
-        msg="Moved $file to $man_dst_dir/$sporttype/2022-2023/$clean_name"
-        echo "$msg" >>"$log_file_dir"/sportSort.log
-        echo "send to notification: $msg" >>"$log_file_dir"/sportSort.log
-        send_notification "$msg"
-    fi
-
-}
-
-file_mover() {
-
-    echo "THIS FILE HANDLED BY file_mover" >>"$log_file_dir"/sportSort.log
-    local file="$1"
-    echo "filemover -  file: $file" >>"$log_file_dir"/sportSort.log
-    local clean_name="$2"
-    echo "filemover -  clean_name: $clean_name" >>"$log_file_dir"/sportSort.log
-    local sporttype="$3"
-    echo "sporttype -  sporttype: $sporttype" >>"$log_file_dir"/sportSort.log
-
-    # Move file to the destination dir with new name, delete if it already exists
-    if [ -n "$(find "$dst_dir/${sporttype}/2022-2023" -maxdepth 1 -type f -iname "$(echo "$clean_name" | tr '[:upper:]' '[:lower:]')")" ]; then
-        rm "$file"
-    else
-        mv -n "$file" "$dst_dir/${sporttype}/2022-2023/$clean_name"
-    fi
-    echo "Moved $file to ""$dst_dir"/"${sporttype}"/2022-2023/"$clean_name""" >>"$log_file_dir"/sportSort.log
-
-}
-
-#________ string and date repair functions
-
-remove_strings() {
-
-    local file="$1"
-
-    new_file="$(echo "$file" |
-        sed -e 's/720p.HDTV.x264-Sweet-Star//g' \
-            -e 's/720p.web.h264//g' \
-            -e 's/720pEN30fps//g' \
-            -e 's/720pEN60fps//g' \
-            -e 's/HZ2.German.720p.HDTV.x264-DoGG//g' \
-            -e 's/HZ1.German.720p.HDTV.x264-DoGG//g' \
-            -e 's/720p.AHDTV.x264-PLUTONiUM//g' \
-            -e 's/sportsnet-//' \
-            -e 's/ RS /. /g' \
-            -e 's/\.RS\./\./g' \
-            -e 's/\.divisional\.round\./. /g' \
-            -e 's/Tailgate.Takedown//g' \
-            -e 's/720p60_EN_T.3//g' \
-            -e 's/720p60_EN_BSSW//g' \
-            -e 's/720p60_EN_\(MSG\|BSMW\|ATT-PT\|ATTSN-PT\|ESPN\|TSN.2\|TSN 2\|BSDET\|NBCS-CH\|NBCS-CA\|SN\|BSSC\|NESN\|TSN.3\|ATT-RM\)//g' \
-            -e 's/\.720p\.WEB-DL\.AAC20\.H264-StatiQ//g' \
-            -e 's/720p\.Home\.Feed\.GC\.WEBRip\.AAC2\.0\.H\.264-BTW//g' \
-            -e 's/1080p.WEB.h264-CBFM//g' \
-            -e 's/1080p.web.h264//g' \
-            -e 's/1080i.HDTV.MPA2.0.H.264-playTV//g' \
-            -e 's/\([0-9]\{4\}\)\.\([0-9]\{2\}\)\.\([0-9]\{2\}\)/\1-\2-\3/' \
-            -e 's/\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)\./\1./' \
-            -e 's/El.Clasico//g' \
-            -e 's/ATTSN-PT//g' \
-            -e 's/NBCSCH//g' \
-            -e 's/.MSG//g' \
-            -e 's/.TNT//g' \
-            -e 's/.BS//g' \
-            -e 's/.TN//g' \
-            -e 's/.TSN2//g' \
-            -e 's/.SNE//g' \
-            -e 's/.ATT//g' \
-            -e 's/.NBCSC//g' \
-            -e 's/.RootS//g' \
-            -e 's/.SN//g' \
-            -e 's/\-\-/_/g' \
-            -e 's/ /./g' \
-            -e 's/\.\.\././g' \
-            -e 's/\.\././g' \
-            -e 's/\.\././g')"
-
-    echo "$new_file"
-
-}
-
-fix_date() {
-
-    local filename="$1"
-    # matches "DD-MM-YYYY", "DD.MM.YYYY", or "DD MM YYYY":
-    local regex='([0-9]{1,2})[. _-]([0-9]{1,2})[. _-]([0-9]{4})'
-    local sport_regex='(NHL|ENGLISH.PREMIER.LEAGUE|SPANISH.LA.LIGA|NBA|NFL|MLB)'
-
-    if [[ "$filename" =~ $regex ]]; then
-        day="${BASH_REMATCH[1]}"
-        month="${BASH_REMATCH[2]}"
-        year="${BASH_REMATCH[3]}"
-
-        # Construct the new date format
-        new_date="${year}-${month}-${day}"
-
-        # Extract the sport type from the filename
-        if [[ "$filename" =~ $sport_regex ]]; then
-            sport_type="${BASH_REMATCH[1]}"
-        fi
-
-        # Extract the match details from the filename
-        match="${filename%.*}"
-        match="${match##*.}"
-        match="${match//vs./vs}"
-
-        # Construct the new file name with the updated date format
-        new_filename="${sport_type}.${new_date}.${match}.mkv"
-
-        echo "$new_filename"
-    else
-        echo "$filename"
-    fi
-}
-
-fix_split_date() {
-
-    local filename="$1"
-
-    local basename
-    basename=$(basename "$filename" .mkv)
-    echo "fix_split_date basename: ${basename}" >>"$log_file_dir"/sportSort.log
-    local extension="${filename##*.}"
-    echo "fix_split_date extension: ${extension}" >>"$log_file_dir"/sportSort.log
-
-    # Extract day and month codes
-    local day_month
-    day_month=$(echo "$basename" | grep -oE '[0-9]{2}\.[0-9]{2}$')
-    echo "fix_split_date day_month: ${day_month}" >>"$log_file_dir"/sportSort.log
-
-    if [[ -z "$day_month" ]]; then
-        echo "$filename" # Return original filename if day and month codes not found
-        echo "fix_split_date: Returned original filename, day and month codes not found." >>"$log_file_dir"/sportSort.log
-        return
-    fi
-
-    local day_code="${day_month%%.*}"
-    echo "fix_split_date day_code: ${day_code}" >>"$log_file_dir"/sportSort.log
-    local month_code="${day_month##*.}"
-    echo "fix_split_date month_code: ${month_code}" >>"$log_file_dir"/sportSort.log
-
-    # Extract year in format yyyy
-    local year
-    year=$(echo "$basename" | grep -oE '\b[0-9]{4}\b')
-    echo "fix_split_date year: ${year}" >>"$log_file_dir"/sportSort.log
-
-    # Replace yyyy and dd.mm with yyyy-mm-dd
-    local new_basename
-    new_basename=$(echo "$basename" | sed "s/\b${year}\b/${year}-${month_code}-${day_code}/" | rev | cut -d "." -f 3- | rev)
-    echo "fix_split_date new_basename: ${new_basename}" >>"$log_file_dir"/sportSort.log
-
-    echo "${new_basename}.${extension}"
-}
-
-fix_date_nhl_rs() {
-
-    local filename="$1"
-
-    local basename
-    basename=$(basename "$filename" .mkv)
-    echo "fix_date basename: ${basename}" >>"$log_file_dir"/sportSort.log
-    local extension="${filename##*.}"
-    echo "fix_date extension: ${extension}" >>"$log_file_dir"/sportSort.log
-
-    # Extract day and month codes
-    local day_month
-    day_month=$(echo "$basename" | grep -oE '[0-9]{2}\.[0-9]{2}$')
-    echo "fix_date day_month: ${day_month}" >>"$log_file_dir"/sportSort.log
-
-    if [[ -z "$day_month" ]]; then
-        echo "$filename" # Return original filename if day and month codes not found
-        echo "fix_date: Returned original filename, day and month codes not found." >>"$log_file_dir"/sportSort.log
-        return
-    fi
-
-    local day_code="${day_month%%.*}"
-    echo "fix_date day_code: ${day_code}" >>"$log_file_dir"/sportSort.log
-    local month_code="${day_month##*.}"
-    echo "fix_date month_code: ${month_code}" >>"$log_file_dir"/sportSort.log
-
-    # Extract year in format yyyy
-    local year
-    year=$(echo "$basename" | grep -oE '\b[0-9]{4}\b')
-    echo "fix_date year: ${year}" >>"$log_file_dir"/sportSort.log
-
-    # Replace yyyy and dd.mm with yyyy-mm-dd
-    local new_basename
-    new_basename=$(echo "$basename" | sed "s/\b${year}\b/${year}-${month_code}-${day_code}/" | rev | cut -d "." -f 3- | rev)
-    echo "fix_date new_basename: ${new_basename}" >>"$log_file_dir"/sportSort.log
-
-    echo "${new_basename}.${extension}"
-}
-
-usa_dateriser() {
-
-    local filename="$1"
-    local sport_type_regex="(NHL|ENGLISH\.PREMIER\.LEAGUE|SPANISH\.LA\.LIGA|NBA|NFL|MLB)"
-    local sport_type=""
-    # local date_regex='([0-9]{4}).([0-9]{1,2}).([0-9]{1,2})'
-    local date_str=""
-    local match_info=""
-
-    # Extract the sport type from the filename
-    if [[ "$filename" =~ $sport_type_regex ]]; then
-        sport_type="${BASH_REMATCH[1]}"
-    fi
-
-    # Log the extracted sport type
-    echo "Sport Type = $sport_type" >>"$log_file_dir"/sportSort.log
-
-    # Now extract the date and set it as a variable. Then format it correctly as yyyy-mm-dd
-
-    # Extract the date string from the file name using regex
-    if [[ "$filename" =~ ([0-9]{1,2})[-\.]([0-9]{1,2})[-\.]([0-9]{4}) ]]; then
-        date_str="${BASH_REMATCH[0]}"
-        year="${BASH_REMATCH[3]}"
-        month="${BASH_REMATCH[2]}"
-        day="${BASH_REMATCH[1]}"
-
-        # Construct the new date format
-        new_date="${year}-${month}-${day}"
-        echo "New date = $new_date" >>"$log_file_dir"/sportSort.log
-    fi
-
-    # Log the extracted date string
-    echo "Date string = $date_str" >>"$log_file_dir"/sportSort.log
-
-    # Extract the match info from the filename
-    match_info=$(echo "$filename" | sed -E "s/^$sport_type\.//; s/\.$date_str\.mkv$//")
-    echo "Match info = $match_info" >>"$log_file_dir"/sportSort.log
-
-    # Construct the new file name with the updated date format
-    new_filename="${sport_type}.${new_date}.${match_info}.mkv"
-
-    echo "usa_dateriser: new base file name: $new_filename" >>"$log_file_dir"/sportSort.log
-
-    echo "$new_filename"
-
-}
-
-fix_consecutive_year() {
-
-    local filename="$1"
-    local new_filename
-    new_filename="$(echo "$filename" | sed -E 's/([0-9]{4})\.([0-9]{4})/\1-\2/g')"
-    echo "$new_filename"
-}
-
-#________ notifications
 
 send_notification() {
-    local msg="$1"
-    # check value of "${webhook_url}", if it is "discord://12345678901234567890/abcdefghijklmnopqrstuvwxyz" then the notification should not be sent and this function exited.
-    if [ "${webhook_url}" = "discord://12345678901234567890/abcdefghijklmnopqrstuvwxyz" ]; then
-        echo "Notification not sent as webhook URL is invalid: ${webhook_url}" >>"$log_file_dir"/sportSort.log
-        return 0
+    [[ -n $webhook_url && $webhook_url != 'discord://12345678901234567890/abcdefghijklmnopqrstuvwxyz' ]] || return 0
+    apprise "$webhook_url" --title sportSort --body "$1" ||
+        log "Warning: Apprise failed for $1"
+}
+
+# NHL abbreviations from sportSort, including its CHC alias.
+declare -A nhl_team_names_map=(
+    [ANA]="Anaheim Ducks"
+    [ARI]="Arizona Coyotes"
+    [BOS]="Boston Bruins"
+    [BUF]="Buffalo Sabres"
+    [CGY]="Calgary Flames"
+    [CAR]="Carolina Hurricanes"
+    [CHC]="Carolina Hurricanes"
+    [CHI]="Chicago Blackhawks"
+    [COL]="Colorado Avalanche"
+    [CBJ]="Columbus Blue Jackets"
+    [DAL]="Dallas Stars"
+    [DET]="Detroit Red Wings"
+    [EDM]="Edmonton Oilers"
+    [FLA]="Florida Panthers"
+    [LAK]="Los Angeles Kings"
+    [MIN]="Minnesota Wild"
+    [MTL]="Montreal Canadiens"
+    [NSH]="Nashville Predators"
+    [NJD]="New Jersey Devils"
+    [NYI]="New York Islanders"
+    [NYR]="New York Rangers"
+    [OTT]="Ottawa Senators"
+    [PHI]="Philadelphia Flyers"
+    [PIT]="Pittsburgh Penguins"
+    [SJS]="San Jose Sharks"
+    [SEA]="Seattle Kraken"
+    [STL]="St. Louis Blues"
+    [TBL]="Tampa Bay Lightning"
+    [TOR]="Toronto Maple Leafs"
+    [VAN]="Vancouver Canucks"
+    [VGK]="Vegas Golden Knights"
+    [WSH]="Washington Capitals"
+    [WPG]="Winnipeg Jets"
+)
+
+# Each parser works on the basename of ONE recording. Remove recognized spans
+# as we go so dates, season labels and quality tags never become team names.
+league_re='(^|[^[:alnum:]])(MLB|NBA|NHL|NFL|EPL|(English[ -]+)?Premier[ -]+League|(Spanish[ -]+)?La[ -]*Liga)([^[:alpha:]]|$)'
+identify_league() {
+    local alias='' folder=$parent label
+    if [[ $name =~ $league_re ]]; then
+        alias=${BASH_REMATCH[2]}
+        labeled=true
+        name=${name/"$alias"/ }
     else
-        echo "Notification sent: $msg" >>"$log_file_dir"/sportSort.log
-        apprise "${webhook_url}" --title "sportSort" --body "${msg}"
-        return $?
+        # Only accept whole folder labels within the selected source tree.
+        # Never take the date or season from an ancestor directory.
+        while [[ -n $folder ]]; do
+            label=${folder##*/}
+            label=${label//[._]/ }
+            if [[ $label =~ $league_re && ${BASH_REMATCH[2]} == "$label" ]]; then
+                alias=$label
+                break
+            fi
+            [[ $folder != "$src_dir" ]] || break
+            folder=${folder%/*}
+        done
+    fi
+    case "$alias" in
+        MLB|NBA|NHL|NFL) league=${alias^^} ;;
+        EPL|*Premier*) league='English Premier League' ;;
+        *Liga) league='Spanish La Liga' ;;
+    esac
+}
+
+# Require two team matches. Use full names for ambiguous nicknames such as
+# Giants, Rangers and Cardinals, which can also refer to other sports.
+is_mlb_team() {
+    local team=${1,,}
+    team=${team//\'/}
+    team=${team//’/}
+    case "$team" in
+        'new york yankees'|'ny yankees'|yankees|nyy|'new york mets'|'ny mets'|mets|nym) ;;
+        'oakland as'|'oakland athletics'|'kansas city athletics'|'philadelphia athletics'|athletics|as) ;;
+        'boston red sox'|'red sox'|'chicago white sox'|'white sox'|'chicago cubs'|cubs) ;;
+        'baltimore orioles'|orioles|'toronto blue jays'|'blue jays'|'tampa bay rays'|'tampa bay devil rays'|'devil rays'|rays) ;;
+        'cleveland guardians'|'cleveland indians'|guardians|indians|'detroit tigers'|tigers|'kansas city royals'|royals|'minnesota twins'|twins) ;;
+        'texas rangers'|'houston astros'|astros|'seattle mariners'|mariners|'california angels'|'anaheim angels'|'los angeles angels'|'la angels'|angels) ;;
+        'atlanta braves'|'milwaukee braves'|'boston braves'|braves|'florida marlins'|'miami marlins'|marlins|'philadelphia phillies'|phillies) ;;
+        'washington nationals'|nationals|'montreal expos'|expos|'washington senators'|'milwaukee brewers'|brewers) ;;
+        'cincinnati reds'|reds|'pittsburgh pirates'|pirates|'st louis cardinals'|'saint louis cardinals'|'st louis browns') ;;
+        'arizona diamondbacks'|diamondbacks|'colorado rockies'|rockies|'san diego padres'|padres|'san francisco giants'|'sf giants') ;;
+        'los angeles dodgers'|'brooklyn dodgers'|'la dodgers'|dodgers) ;;
+        *) return 1 ;;
+    esac
+}
+
+# For year-last and old split dates, switch automatically if unambiguous.
+day_month() {
+    local first=$((10#$1)) second=$((10#$2))
+    if (( second > 12 )) || { (( first <= 12 )) && [[ $date_order == MDY ]]; }; then
+        mm=$first dd=$second
+    else
+        dd=$first mm=$second
+    fi
+}
+
+# A date can appear before or after the matchup. Include a numeric boundary
+# so the trailing year of a range is never mistaken for a two-digit month.
+yr='[12][0-9]{3}'
+ymd="(^|[^0-9])(($yr)[ -]+([0-9]{1,2})[ -]+([0-9]{1,2}))([^0-9]|\$)"
+compact="(^|[^0-9])(($yr)([0-9]{2})([0-9]{2}))([^0-9]|\$)"
+dmy="(^|[^0-9])(([0-9]{1,2})[ -]+([0-9]{1,2})[ -]+($yr))([^0-9]|\$)"
+range="(^|[^[:alnum:]])([Ss]?($yr)[ -]+($yr|[0-9]{2}))([^[:alnum:]]|\$)"
+range_pair="(^|[^[:alnum:]])([Ss]?($yr)-($yr|[0-9]{2})[ -]+([0-9]{1,2})[ -]+([0-9]{1,2}))([^0-9]|\$)"
+single="(^|[^[:alnum:]])([Ss]?($yr))([^[:alnum:]]|\$)"
+pair='(^|[ -])([0-9]{1,2})[ -]+([0-9]{1,2})[ -]*$'
+
+is_season_range() {
+    local next=$(($1+1))
+    [[ $2 == "$next" || $2 == "${next: -2}" ]]
+}
+
+parse_date_and_season() {
+    local yyyy='' mm='' dd='' span='' first='' last='' found=''
+    # A range followed immediately by MM.DD uses the appropriate half of
+    # the season. A plain date like 2009-10-03 has one fewer field.
+    if [[ $name =~ $range_pair ]] && is_season_range "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; then
+        span=${BASH_REMATCH[2]} first=${BASH_REMATCH[3]}
+        mm=$((10#${BASH_REMATCH[5]})) dd=$((10#${BASH_REMATCH[6]}))
+        yyyy=$((first + (mm < 7)))
+        season="$first-$((first+1))"
+    elif [[ $name =~ $ymd || $name =~ $compact ]]; then
+        span=${BASH_REMATCH[2]} yyyy=${BASH_REMATCH[3]}
+        mm=$((10#${BASH_REMATCH[4]})) dd=$((10#${BASH_REMATCH[5]}))
+    elif [[ $name =~ $dmy ]]; then
+        span=${BASH_REMATCH[2]} yyyy=${BASH_REMATCH[5]}
+        day_month "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+    fi
+    if [[ -n $span ]]; then
+        name=${name/"$span"/ }
+        # Reject two potential game dates rather than guessing which is real.
+        if [[ $name =~ $ymd || $name =~ $compact || $name =~ $dmy ]]; then
+            reason='multiple dates'; return 1
+        fi
     fi
 
+    # Parse an independent season token after removing the complete date.
+    # This also handles 1999-00, 2019.2020, Season 2021 and S2022.
+    if [[ -z $season && $name =~ $range ]]; then
+        found=${BASH_REMATCH[2]} first=${BASH_REMATCH[3]} last=${BASH_REMATCH[4]}
+        if is_season_range "$first" "$last"; then
+            season="$first-$((first+1))"
+            name=${name/"$found"/ }
+        fi
+    fi
+    if [[ -z $season && $name =~ $single ]]; then
+        found=${BASH_REMATCH[2]} season=${BASH_REMATCH[3]}
+        name=${name/"$found"/ }
+    fi
+
+    # Historical sportSort style: NHL.RS.2017.Teams.vs.Teams.31.12
+    if [[ -z $yyyy && -n $season && $name =~ $pair ]]; then
+        span=${BASH_REMATCH[0]}
+        day_month "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        name=${name%"$span"}
+        yyyy=${season%-*}
+        if [[ $season == *-* ]]; then
+            if (( mm < 7 )); then yyyy=${season#*-}; fi
+        else
+            # A standalone year in this format is part of the event date.
+            season=''
+        fi
+    fi
+    if [[ -z $yyyy ]]; then reason='missing date'; return 1; fi
+    printf -v game_date '%04d-%02d-%02d' "$yyyy" "$mm" "$dd"
+    if ! date -u -d "$game_date" +%F >/dev/null 2>&1; then
+        reason="invalid date $game_date"; return 1
+    fi
+    if [[ -n $league ]]; then choose_season; fi
 }
 
-#________ clean up after each run
-
-cleanup() {
-
-    # Remove any .nfo files within the source directory
-    find "$src_dir" -name "*.nfo" -delete
-    # Remove any empty directories within the source directory
-    find "$src_dir" -mindepth 1 -type d -empty -delete
+choose_season() {
+    [[ -z $season ]] || return 0
+    local yyyy=${game_date:0:4} mm=$((10#${game_date:5:2})) first
+    if [[ $league == MLB || $season_mode == calendar ]]; then
+        season=$yyyy
+    else
+        first=$((yyyy - (mm < 7)))
+        season="$first-$((first+1))"
+    fi
 }
 
-#________ dev only function
-
-log_clean() {
-
-    echo "NewRun" >"$log_file_dir"/sportSort.log
+# Keep the old release variants, but match whole metadata fields. In
+# particular, a fragment such as "BS" must never eat part of a team name.
+clean_metadata() {
+    sed -E '
+        s/^( *sportsnet[ -]+)//I
+        s/\bs([12][0-9]{3})e[0-9]+\b/ S\1 /gI
+        s/\b(ice hockey|stats|hz[12] german)\b/ /gI
+        s/([ -]+)([0-9]{3,4}[pi][[:alnum:]]*|4K|UHD|A?HDTV|WEB([ -]?(DL|Rip))?|[hx] ?26[45]|HEVC|AV1|AAC[0-9]*|PROPER|REPACK)([ -].*|$)/ /I
+        s/[ -]+(ATTSN-PT|ATT-PT|ATT-RM|NBCSCH|NBCSC|MSG|TNT|ESPN[0-9]?|TSN ?[0-9]?|SNE?|RootS|NESN|BSSW|BSMW|BSDET|BSSC|Home Feed|Away Feed|National Feed)([ -].*|$)/ /I
+        s/\b(regular[ -]+season|pre[ -]?season|post[ -]?season|divisional[ -]+round|wild[ -]?card([ -]round)?|world[ -]+series|el[ -]+clasico|tailgate[ -]+takedown|playoffs?|finals|ALCS|NLCS|ALDS|NLDS|ALWC|NLWC|RS|season)\b/ /gI
+        s/\b((week|wk|round|matchday|game|gm|g|part|hz)[ -]*[0-9]+|s[0-9]{1,3}e[0-9]+)\b/ /gI
+        s/ +/ /g
+    ' <<<"$name"
 }
 
-#________ set list
+format_team() {
+    local team=$1 word out='' code=${1^^}
+    local -a words
+    if [[ $league == NHL && $code =~ ^[A-Z]{3}$ && -n ${nhl_team_names_map[$code]:-} ]]; then
+        formatted=${nhl_team_names_map[$code]}
+        return
+    fi
+    read -r -a words <<<"$team"
+    for word in "${words[@]}"; do
+        case "${word,,}" in
+            fc|cf|afc|ac|cd|rc|rcd|ud|ny|la|okc|uk|us) word=${word^^} ;;
+            st) word='St.' ;;
+            *)
+                if [[ $word == "${word,,}" || ( $word == "${word^^}" && ${#word} -gt 3 ) ]]; then
+                    word=${word,,}
+                    word=${word^}
+                fi ;;
+        esac
+        out+="${out:+ }$word"
+    done
+    formatted=$out
+}
 
-run_setup
-# log_clean # enable for testing only
-send_to_sort
-cleanup
+parse_matchup() {
+    local text=${name//-/ } left right formatted
+    local delimiter=' ([Vv][Ss]?|[Vv][Ee][Rr][Ss][Uu][Ss]|[Aa][Tt]) '
+    text=${text//@/ vs }
+    while [[ $text == *'  '* ]]; do text=${text//  / }; done
+    text=${text# }; text=${text% }
+    if [[ ! $text =~ $delimiter ]]; then reason='missing matchup'; return 1; fi
+    local sep=${BASH_REMATCH[0]}
+    left=${text%%"$sep"*}
+    right=${text#*"$sep"}
+    if [[ ! $left =~ [[:alpha:]] || ! $right =~ [[:alpha:]] || $right =~ $delimiter ||
+          $text =~ (^|[[:space:]])[0-9]{4}([[:space:]]|$) ]]; then
+        reason='ambiguous teams'; return 1
+    fi
+    if [[ -z $league ]]; then
+        if is_mlb_team "$left" && is_mlb_team "$right"; then
+            league=MLB
+        elif [[ -n $default_league ]]; then
+            league=$default_league
+        else
+            reason='unknown league, add a league label or set default_league'
+            return 1
+        fi
+        choose_season
+    fi
+    format_team "$left"; team1=$formatted
+    format_team "$right"; team2=$formatted
+}
+
+# Queue only the successful library destinations. Preview prints the same
+# plan without opening a connection. Folder mode collapses an entire batch.
+declare -A pulse_paths=()
+queue_autopulse() {
+    local path=$1
+    if [[ $autopulse_mode == folder ]]; then path=${path%/*}; fi
+    path="${autopulse_root%/}/${path#"$dst_dir/"}"
+    pulse_paths["$path"]=1
+}
+
+refresh_autopulse() {
+    local path reply auth='' endpoint="${autopulse_url%/}/triggers/$pulse_trigger"
+    if [[ $dry_run == false && -n $autopulse_username ]]; then
+        # Supply Basic auth on stdin so credentials stay out of curl's argv.
+        auth=$(printf '%s:%s' "$autopulse_username" "$autopulse_password" | base64 -w 0)
+        auth="header = \"Authorization: Basic $auth\""
+    fi
+    for path in "${!pulse_paths[@]}"; do
+        if [[ $dry_run == true ]]; then
+            log "WOULD REFRESH via AutoPulse ($autopulse_mode) $path"
+            continue
+        fi
+        if ! reply=$(curl -q --config - --silent --show-error --globoff \
+                --connect-timeout 4 --max-time 15 --get --data-urlencode "$pulse_param=$path" \
+                --output /dev/null --write-out '%{http_code}:%{content_type}' \
+                "$endpoint" <<<"$auth"); then
+            log "AutoPulse unreachable for $path. The recording was moved."
+        else
+            case "$reply" in
+                204:*) log "AutoPulse filtered $path (HTTP 204). Check trigger filters." ;;
+                200:application/json*|201:application/json*|202:*)
+                    log "AutoPulse queued $path"
+                    continue ;;
+                *) log "AutoPulse did not confirm $path (HTTP ${reply%%:*}). Check the API URL, credentials and $pulse_trigger trigger." ;;
+            esac
+        fi
+        ((++errors))
+    done
+}
+
+declare -A planned=()
+sorted=0 manual=0 skipped=0 errors=0
+move_recording() {
+    local source=$1 target=$2 category=$3 key=${2,,} action='MOVE'
+    [[ $source != "$target" ]] || return 0
+    if [[ -e $target || -L $target || -n ${planned[$key]:-} ]]; then
+        log "SKIP (destination already exists or is planned) $source -> $target"
+        ((++skipped))
+        return
+    fi
+    if [[ $dry_run == true ]]; then
+        action='WOULD MOVE'
+    else
+        if ! mkdir -p -- "${target%/*}" || ! mv -nT -- "$source" "$target" || [[ -e $source ]]; then
+            log "FAILED or target taken: $source -> $target"
+            ((++errors))
+            return
+        fi
+    fi
+    planned[$key]=1
+    if [[ $category == review ]]; then
+        ((++manual))
+        log "$action (review, $reason) $source -> $target"
+        if [[ $dry_run == false ]]; then send_notification "Review ($reason): $source -> $target"; fi
+    else
+        ((++sorted))
+        log "$action $source -> $target"
+        if [[ $autopulse_enabled == true ]]; then queue_autopulse "$target"; fi
+    fi
+}
+
+# Keep subtitle qualifiers outside the matchup parser, including when quality
+# tags precede them. Use known language codes so teams like BOS stay intact.
+split_sidecar_suffix() {
+    local tag prefix
+    local subtitle_tag='^(en|eng|english|es|spa|spanish|fr|fre|fra|de|deu|ger|it|ita|pt|por|ja|jpn|ko|kor|zh|chi|zho|ru|rus|ar|ara|nl|nld|dut)(-([a-z]{2}|[0-9]{3}))?$'
+    if [[ ${ext,,} == srt ]]; then
+        while [[ $stem == *.* ]]; do
+            tag=${stem##*.}
+            prefix=${stem%.*}
+            # CHI can mean the Chicago Blackhawks or a subtitle language.
+            if [[ ${prefix,,} =~ (^|[._\ -])(vs|v|at|versus)$ ]]; then break; fi
+            if [[ ! ${tag,,} =~ $subtitle_tag && ! ${tag,,} =~ ^(forced|default|sdh|cc|hi|foreign)$ ]]; then
+                break
+            fi
+            ext="$tag.$ext"
+            stem=$prefix
+        done
+    fi
+    # A DVR can include the video extension in the sidecar, e.g. game.ts.edl.
+    if [[ ${stem,,} =~ \.(mkv|mp4|ts|mpg)$ ]]; then
+        ext="${stem##*.}.$ext"
+        stem=${stem%.*}
+    fi
+}
+
+sort_recording() {
+    local file=$1 base=${1##*/} stem ext name league='' season='' game_date='' labeled=false
+    local parent=${file%/*}
+    local team1='' team2='' reason='' review_folder='Unknown Season'
+    stem=${base%.*} ext=${base##*.}
+    case ${ext,,} in
+        srt|edl) split_sidecar_suffix ;;
+    esac
+    name=${stem//[._]/ }
+    name=${name//[\[\]\(\)\{\}]/ }
+    shopt -s nocasematch
+    identify_league
+    shopt -u nocasematch
+    # Preserve a previously explicit season on repeat in-place runs.
+    if [[ ${parent%/*} == "$dst_dir/$league" && ${parent##*/} == 'Season '* &&
+          $stem == "$league - "????-??-??" - "*" vs "* ]]; then
+        return 0
+    fi
+    if [[ $dry_run == false && -n $log_file_dir ]]; then
+        printf '%s\n' "$base" >>"$log_file_dir/sportSort_filename.log"
+    fi
+    name=$(clean_metadata)
+    if parse_date_and_season && parse_matchup; then
+        local new_name="$league - $game_date - $team1 vs $team2.$ext"
+        move_recording "$file" "$dst_dir/$league/Season $season/$new_name" sorted
+    elif [[ -n $man_dst_dir && $labeled == true ]]; then
+        if [[ -n $season ]]; then review_folder="Season $season"; fi
+        move_recording "$file" "$man_dst_dir/$league/$review_folder/$base" review
+    else
+        log "SKIP ($reason) $file"
+        ((++skipped))
+    fi
+}
+
+# NUL delimiters preserve filenames verbatim. Snapshot and sort the input
+# first, so moving a game can never add it to the current run a second time.
+scan_source() {
+    local -a search=("$src_dir")
+    local dir
+    for dir in "$dst_dir" "$man_dst_dir"; do
+        if [[ $dir == "$src_dir/"* && -d $dir ]]; then
+            search+=( -type d -samefile "$dir" -prune -o )
+        fi
+    done
+    search+=( -type f '(' -iname '*.mkv' -o -iname '*.mp4'
+              -o -iname '*.srt' -o -iname '*.ts' -o -iname '*.edl' -o -iname '*.mpg' ')' )
+    # All real paths are absolute. Mark younger candidates so the user can
+    # distinguish an age deferral from an empty source or a failed parse.
+    if (( 10#$min_age_minutes > 0 )); then
+        search+=( '(' -mmin "+$min_age_minutes" -print0 -o -printf 'recent:%p\0' ')' )
+    else
+        search+=( -print0 )
+    fi
+    find "${search[@]}" | LC_ALL=C sort -z
+}
+
+if [[ $dry_run == true ]]; then log 'PREVIEW ONLY. No recordings will be moved.'; fi
+# lastpipe keeps the counts in this shell and pipefail reports scan errors.
+shopt -s lastpipe
+scan_source | while IFS= read -r -d '' recording; do
+    if [[ $recording == recent:* ]]; then
+        log "SKIP (too recent, min_age_minutes=$min_age_minutes) ${recording#recent:}"
+        ((++skipped))
+        continue
+    fi
+    sort_recording "$recording"
+done
+if [[ $autopulse_enabled == true ]] && (( ${#pulse_paths[@]} )); then
+    refresh_autopulse
+fi
+log "Sorted: $sorted | Review: $manual | Skipped: $skipped | Errors: $errors"
+(( errors == 0 ))
